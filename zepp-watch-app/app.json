@@ -1,0 +1,70 @@
+{
+  "configVersion": "v2",
+  "app": {
+    "appId": 1099881,
+    "appName": "WatchAI",
+    "appType": "app",
+    "version": {
+      "code": 2,
+      "name": "1.1.0"
+    },
+    "vender": "WatchAI",
+    "description": "Amazfit GTR 3 Pro 專屬 AI 語音通話介面 (Gemini / Grok / Claude / Muse)",
+    "icon": "icon.png"
+  },
+  "permissions": [
+    "data:os.device.info"
+  ],
+  "runtime": {
+    "apiVersion": {
+      "compatible": "1.0.0",
+      "target": "1.0.1",
+      "minVersion": "1.0.0"
+    }
+  },
+  "targets": {
+    "gtr3-pro": {
+      "module": {
+        "page": {
+          "pages": [
+            "page/index"
+          ]
+        },
+        "app-side": {
+          "path": "app-side/index"
+        }
+      },
+      "platforms": [
+        {
+          "name": "gtr3-pro",
+          "deviceSource": 229
+        },
+        {
+          "name": "gtr3-pro-w",
+          "deviceSource": 230
+        },
+        {
+          "name": "gtr3-pro-le",
+          "deviceSource": 242
+        },
+        {
+          "name": "gtr3-pro-cn",
+          "deviceSource": 6095106
+        }
+      ],
+      "designWidth": 480
+    }
+  },
+  "i18n": {
+    "zh-TW": {
+      "appName": "WatchAI 語音"
+    },
+    "zh-CN": {
+      "appName": "WatchAI 语音"
+    },
+    "en-US": {
+      "appName": "WatchAI"
+    }
+  },
+  "defaultLanguage": "zh-TW"
+}

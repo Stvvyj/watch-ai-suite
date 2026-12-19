@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">WatchAI 語音助手</string>
+    <string name="tile_label">手錶 AI 通話</string>
+</resources>

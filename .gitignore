@@ -1,0 +1,12 @@
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/*.jks
+zepp-watch-app/dist/
+zepp-watch-app/node_modules/
+release/
+*.apk
+*.zab
+*.zpk
+.DS_Store
