@@ -5,8 +5,8 @@
     "appName": "WatchAI",
     "appType": "app",
     "version": {
-      "code": 2,
-      "name": "1.1.0"
+      "code": 3,
+      "name": "1.1.1"
     },
     "vender": "WatchAI",
     "description": "Amazfit GTR 3 Pro 專屬 AI 語音通話介面 (Gemini / Grok / Claude / Muse)",

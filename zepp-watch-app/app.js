@@ -1,16 +1,26 @@
+import './shared/device-polyfill'
 import { MessageBuilder } from './shared/message'
-
-const appId = 1099881
-const messageBuilder = new MessageBuilder({ appId })
 
 App({
   globalData: {
-    messageBuilder
+    messageBuilder: null
   },
   onCreate() {
-    messageBuilder.connect()
+    let appId = 1099881
+    try {
+      if (hmApp && hmApp.packageInfo) {
+        appId = hmApp.packageInfo().appId || 1099881
+      }
+    } catch (e) {}
+
+    this.globalData.messageBuilder = new MessageBuilder({
+      appId
+    })
+    this.globalData.messageBuilder.connect()
   },
   onDestroy() {
-    messageBuilder.disConnect()
+    if (this.globalData.messageBuilder) {
+      this.globalData.messageBuilder.disConnect()
+    }
   }
 })

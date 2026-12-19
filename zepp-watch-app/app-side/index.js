@@ -1,13 +1,13 @@
 import { MessageBuilder } from '../shared/message'
 
 const BRIDGE_BASE = 'http://127.0.0.1:8765'
-const messageBuilder = new MessageBuilder({ appId: 1099881 })
+const messageBuilder = new MessageBuilder()
 
-async function callAndroidBridge(path, method = 'GET', bodyObj = null) {
+async function callAndroidBridge(path, method, bodyObj) {
   try {
     const reqOpts = {
       url: `${BRIDGE_BASE}${path}`,
-      method,
+      method: method || 'GET',
       headers: {
         'Content-Type': 'application/json'
       }
@@ -21,29 +21,33 @@ async function callAndroidBridge(path, method = 'GET', bodyObj = null) {
       try {
         data = JSON.parse(data)
       } catch (e) {
-        data = { state: 'ERROR', transcript: data }
+        data = { state: 'ERROR', label: '回應異常', active: false, transcript: data }
       }
     }
-    return { ok: true, data: data || {} }
+    return data || {}
   } catch (err) {
     return {
-      ok: false,
-      data: {
-        state: 'OFFLINE',
-        label: '未連上手機 App',
-        active: false,
-        provider: 'WatchAI',
-        transcript: '請先在手機開啟 WatchAI 語音助手並允許背景執行'
-      }
+      state: 'OFFLINE',
+      label: '未連上手機 App',
+      active: false,
+      provider: 'WatchAI',
+      transcript: '請先在手機開啟 WatchAI 語音助手'
     }
   }
 }
 
 AppSideService({
   onInit() {
-    messageBuilder.listen()
+    messageBuilder.listen(() => {})
+
     messageBuilder.on('request', async (ctx) => {
-      const payload = ctx.request.payload || {}
+      let payload = {}
+      try {
+        payload = messageBuilder.buf2Json(ctx.request.payload) || {}
+      } catch (e) {
+        payload = {}
+      }
+
       let result
       switch (payload.method) {
         case 'START_CALL':
@@ -63,7 +67,10 @@ AppSideService({
           result = await callAndroidBridge('/status', 'GET')
           break
       }
-      ctx.response({ data: result.data })
+
+      ctx.response({
+        data: { result }
+      })
     })
   },
   onRun() {},
