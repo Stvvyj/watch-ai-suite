@@ -1,6 +1,11 @@
 package com.watchai.app.audio
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -23,7 +28,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -33,11 +37,17 @@ class BluetoothAudioRouter(private val context: Context) {
         private const val TAG = "BluetoothAudioRouter"
         const val INPUT_SAMPLE_RATE = 16000
         const val OUTPUT_SAMPLE_RATE = 24000
-        // 40ms of 16kHz 16-bit mono PCM = 1280 bytes
         private const val CAPTURE_CHUNK_BYTES = 1280
     }
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val bluetoothAdapter: BluetoothAdapter? =
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+
+    @Volatile
+    private var headsetProxy: BluetoothHeadset? = null
+    private var activeVoiceRecDevice: BluetoothDevice? = null
+
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -53,8 +63,51 @@ class BluetoothAudioRouter(private val context: Context) {
     private val scoConnected = AtomicBoolean(false)
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
 
-    var activeBluetoothDeviceName: String = "未偵測到藍牙通話裝置"
+    var activeBluetoothDeviceName: String = "正在掃描藍牙裝置..."
         private set
+
+    init {
+        bindHeadsetProxy()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun bindHeadsetProxy() {
+        try {
+            bluetoothAdapter?.getProfileProxy(
+                context,
+                object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
+                        if (profile == BluetoothProfile.HEADSET) {
+                            headsetProxy = proxy as? BluetoothHeadset
+                            Log.i(TAG, "BluetoothHeadset proxy connected")
+                        }
+                    }
+
+                    override fun onServiceDisconnected(profile: Int) {
+                        if (profile == BluetoothProfile.HEADSET) {
+                            headsetProxy = null
+                        }
+                    }
+                },
+                BluetoothProfile.HEADSET
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "bindHeadsetProxy failed: ${e.message}")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun findConnectedHfpWatch(): BluetoothDevice? {
+        val list = try {
+            headsetProxy?.connectedDevices.orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return list.firstOrNull {
+            val n = it.name ?: ""
+            n.contains("GTR", ignoreCase = true) || n.contains("Amazfit", ignoreCase = true)
+        } ?: list.firstOrNull()
+    }
 
     fun findBluetoothWatchCommDevice(): AudioDeviceInfo? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -79,19 +132,45 @@ class BluetoothAudioRouter(private val context: Context) {
             ?: inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
     }
 
+    @SuppressLint("MissingPermission")
     fun getAvailableBluetoothName(): String {
+        val hfp = findConnectedHfpWatch()
+        if (hfp != null) {
+            val name = try { hfp.name } catch (_: Exception) { null } ?: hfp.address
+            return "$name (HFP 已連線)"
+        }
         val dev = findBluetoothWatchCommDevice() ?: findBluetoothOutputDevice()
         if (dev != null) {
-            val typeTag = if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) "HFP/SCO" else "BLE"
+            val typeTag = if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) "SCO" else "BLE"
             val name = dev.productName?.toString()?.takeIf { it.isNotBlank() } ?: "藍牙通話裝置"
             return "$name ($typeTag)"
         }
         val a2dp = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
         if (a2dp != null) {
-            return "${a2dp.productName} (僅媒體音訊，請開啟手錶藍牙通話)"
+            return "${a2dp.productName} (僅媒體音訊)"
         }
-        return "未偵測到藍牙通話裝置 (請確認 GTR 3 Pro 藍牙通話已連線)"
+        return "未偵測到 HFP 裝置"
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun buildDiagnosticSummary(): String {
+        val hfpNames = try {
+            headsetProxy?.connectedDevices?.joinToString { "${it.name}(audio=${headsetProxy?.isAudioConnected(it)})" }
+        } catch (e: Exception) {
+            "err:${e.message}"
+        } ?: "proxy=null"
+
+        val commNames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.availableCommunicationDevices.joinToString { "${it.productName}[t=${it.type}]" }
+        } else "api<31"
+
+        val outNames = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+            .joinToString { "${it.productName}[t=${it.type}]" }
+            .ifBlank { "none" }
+
+        return "診斷 HFP=[$hfpNames] | Comm=[$commNames] | BtOut=[$outNames]"
     }
 
     @SuppressLint("MissingPermission")
@@ -110,6 +189,8 @@ class BluetoothAudioRouter(private val context: Context) {
             previousAudioMode = audioManager.mode
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             audioManager.isSpeakerphoneOn = false
+
+            onStatusMessage(buildDiagnosticSummary())
 
             var btOut: AudioDeviceInfo? = null
             var btIn: AudioDeviceInfo? = null
@@ -201,7 +282,6 @@ class BluetoothAudioRouter(private val context: Context) {
             audioTrack = track
             track.play()
 
-            // Capture loop
             recordJob = launch(Dispatchers.IO) {
                 val buffer = ByteArray(CAPTURE_CHUNK_BYTES)
                 while (isActive && running.get()) {
@@ -213,7 +293,6 @@ class BluetoothAudioRouter(private val context: Context) {
                 }
             }
 
-            // Playback loop
             playJob = launch(Dispatchers.IO) {
                 while (isActive && running.get()) {
                     try {
@@ -267,38 +346,51 @@ class BluetoothAudioRouter(private val context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
     private suspend fun routeToBluetoothAndWait(onStatusMessage: (String) -> Unit): Boolean {
-        var requestedModern = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val btDevice = findBluetoothWatchCommDevice()
-            if (btDevice != null) {
-                val ok = audioManager.setCommunicationDevice(btDevice)
-                requestedModern = ok
-                activeBluetoothDeviceName = btDevice.productName?.toString()?.takeIf { it.isNotBlank() }
-                    ?: "藍牙手錶 (SCO)"
-                onStatusMessage("正在接通手錶藍牙通話：$activeBluetoothDeviceName...")
+        // Strategy 1: Force HFP SCO open via BluetoothHeadset.startVoiceRecognition (works on watches hidden from availableCommunicationDevices!)
+        val hfpWatch = findConnectedHfpWatch()
+        if (hfpWatch != null) {
+            try {
+                val vrStarted = headsetProxy?.startVoiceRecognition(hfpWatch) == true
+                if (vrStarted) {
+                    activeVoiceRecDevice = hfpWatch
+                    onStatusMessage("已透過 HFP VoiceRecognition 喚醒手錶：${hfpWatch.name}")
+                }
+            } catch (e: Exception) {
+                onStatusMessage("HFP VoiceRecognition 失敗：${e.message}")
             }
         }
 
-        // Also trigger legacy SCO on Chinese ROMs (Vivo OriginOS) to guarantee HFP audio link opens
+        // Strategy 2: Modern Android 12+ setCommunicationDevice
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val btDevice = findBluetoothWatchCommDevice()
+            if (btDevice != null) {
+                audioManager.setCommunicationDevice(btDevice)
+            }
+        }
+
+        // Strategy 3: Legacy startBluetoothSco fallback
         try {
             audioManager.startBluetoothSco()
             audioManager.isBluetoothScoOn = true
-        } catch (e: Exception) {
-            Log.w(TAG, "startBluetoothSco warning: ${e.message}")
-        }
+        } catch (_: Exception) {}
 
-        // Wait up to 2.0s for SCO link to actually become active before creating AudioRecord/AudioTrack
-        repeat(20) {
+        // Wait up to 2.5s for SCO or HFP audio link to become active
+        repeat(25) {
             if (!running.get()) return false
+            val hfpAudioOn = hfpWatch != null && try {
+                headsetProxy?.isAudioConnected(hfpWatch) == true
+            } catch (_: Exception) { false }
+
             val modernActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val cur = audioManager.communicationDevice
                 cur?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                     cur?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
             } else false
 
-            if (scoConnected.get() || modernActive) {
+            if (hfpAudioOn || scoConnected.get() || modernActive) {
                 activeBluetoothDeviceName = getAvailableBluetoothName()
                 onStatusMessage("已接通手錶麥克風與喇叭：$activeBluetoothDeviceName")
                 return true
@@ -306,15 +398,9 @@ class BluetoothAudioRouter(private val context: Context) {
             delay(100)
         }
 
-        return if (requestedModern || findBluetoothOutputDevice() != null) {
-            activeBluetoothDeviceName = getAvailableBluetoothName()
-            onStatusMessage("已切換至藍牙通道：$activeBluetoothDeviceName")
-            true
-        } else {
-            activeBluetoothDeviceName = getAvailableBluetoothName()
-            onStatusMessage("未偵測到手錶 HFP 藍牙通話，目前改用手機收音（請確認 GTR 3 Pro 藍牙通話已連線）")
-            false
-        }
+        activeBluetoothDeviceName = getAvailableBluetoothName()
+        onStatusMessage("等待手錶 SCO 逾時（目前：${activeBluetoothDeviceName}）")
+        return findBluetoothOutputDevice() != null
     }
 
     fun enqueuePlaybackPcm24k(pcmBytes: ByteArray) {
@@ -331,10 +417,10 @@ class BluetoothAudioRouter(private val context: Context) {
             audioTrack?.pause()
             audioTrack?.flush()
             audioTrack?.play()
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
+    @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
     fun stop() {
         if (!running.getAndSet(false)) return
@@ -344,6 +430,13 @@ class BluetoothAudioRouter(private val context: Context) {
         playJob?.cancel()
         playbackQueue.clear()
 
+        activeVoiceRecDevice?.let { dev ->
+            try {
+                headsetProxy?.stopVoiceRecognition(dev)
+            } catch (_: Exception) {}
+        }
+        activeVoiceRecDevice = null
+
         scoReceiver?.let {
             try {
                 context.unregisterReceiver(it)
@@ -351,14 +444,10 @@ class BluetoothAudioRouter(private val context: Context) {
         }
         scoReceiver = null
 
-        try {
-            echoCanceler?.release()
-        } catch (_: Exception) {}
+        try { echoCanceler?.release() } catch (_: Exception) {}
         echoCanceler = null
 
-        try {
-            noiseSuppressor?.release()
-        } catch (_: Exception) {}
+        try { noiseSuppressor?.release() } catch (_: Exception) {}
         noiseSuppressor = null
 
         try {
@@ -376,9 +465,7 @@ class BluetoothAudioRouter(private val context: Context) {
         audioTrack = null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            try {
-                audioManager.clearCommunicationDevice()
-            } catch (_: Exception) {}
+            try { audioManager.clearCommunicationDevice() } catch (_: Exception) {}
         }
         try {
             audioManager.isBluetoothScoOn = false
@@ -386,9 +473,7 @@ class BluetoothAudioRouter(private val context: Context) {
         } catch (_: Exception) {}
 
         audioFocusRequest?.let {
-            try {
-                audioManager.abandonAudioFocusRequest(it)
-            } catch (_: Exception) {}
+            try { audioManager.abandonAudioFocusRequest(it) } catch (_: Exception) {}
         }
         audioFocusRequest = null
 

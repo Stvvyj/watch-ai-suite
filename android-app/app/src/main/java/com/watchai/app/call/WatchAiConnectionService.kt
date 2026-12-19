@@ -54,11 +54,13 @@ class WatchAiConnectionService : ConnectionService() {
                 val tm = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
                 val handle = getPhoneAccountHandle(context)
                 val extras = Bundle().apply {
-                    putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+                    putParcelable(TelecomManager.EXTRA_INCOMING_CALL_ADDRESS, Uri.fromParts("tel", "999", null))
                 }
-                tm.placeCall(Uri.fromParts("tel", "AI", null), extras)
+                tm.addNewIncomingCall(handle, extras)
+                SessionStateHolder.appendLog("Telecom 虛擬通話已發起")
             } catch (e: Exception) {
                 Log.w(TAG, "placeVirtualCall failed: ${e.message}")
+                SessionStateHolder.appendLog("Telecom 發起失敗：${e.message}")
             }
         }
 
@@ -69,6 +71,20 @@ class WatchAiConnectionService : ConnectionService() {
                 activeConnection = null
             }
         }
+    }
+
+    override fun onCreateIncomingConnection(
+        connectionManagerPhoneAccount: PhoneAccountHandle?,
+        request: ConnectionRequest?
+    ): Connection {
+        val conn = WatchAiConnection(applicationContext).apply {
+            connectionProperties = Connection.PROPERTY_SELF_MANAGED
+            audioModeIsVoip = true
+            setCallerDisplayName("WatchAI", TelecomManager.PRESENTATION_ALLOWED)
+            setActive()
+        }
+        activeConnection = conn
+        return conn
     }
 
     override fun onCreateOutgoingConnection(

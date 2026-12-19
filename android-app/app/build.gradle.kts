@@ -12,8 +12,8 @@ android {
         applicationId = "com.watchai.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = (System.getenv("WATCHAI_VERSION_CODE")?.toIntOrNull()) ?: 10200
-        versionName = System.getenv("WATCHAI_VERSION_NAME") ?: "1.2.0"
+        versionCode = (System.getenv("WATCHAI_VERSION_CODE")?.toIntOrNull()) ?: 10201
+        versionName = System.getenv("WATCHAI_VERSION_NAME") ?: "1.2.1"
     }
 
     signingConfigs {
