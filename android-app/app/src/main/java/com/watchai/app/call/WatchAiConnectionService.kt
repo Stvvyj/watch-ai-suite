@@ -86,6 +86,17 @@ class WatchAiConnectionService : ConnectionService() {
     }
 
     class WatchAiConnection(private val ctx: Context) : Connection() {
+        @Suppress("DEPRECATION")
+        override fun onCallAudioStateChanged(state: android.telecom.CallAudioState?) {
+            super.onCallAudioStateChanged(state)
+            if (state != null &&
+                (state.supportedRouteMask and android.telecom.CallAudioState.ROUTE_BLUETOOTH) != 0 &&
+                state.route != android.telecom.CallAudioState.ROUTE_BLUETOOTH
+            ) {
+                setAudioRoute(android.telecom.CallAudioState.ROUTE_BLUETOOTH)
+            }
+        }
+
         override fun onDisconnect() {
             setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
             destroy()

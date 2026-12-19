@@ -1,9 +1,13 @@
 package com.watchai.app.audio
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -16,8 +20,10 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -36,20 +42,23 @@ class BluetoothAudioRouter(private val context: Context) {
     private var audioTrack: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var scoReceiver: BroadcastReceiver? = null
 
+    private var setupJob: Job? = null
     private var recordJob: Job? = null
     private var playJob: Job? = null
     private val playbackQueue = LinkedBlockingQueue<ByteArray>(200)
     private val running = AtomicBoolean(false)
+    private val scoConnected = AtomicBoolean(false)
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
 
     var activeBluetoothDeviceName: String = "未偵測到藍牙通話裝置"
         private set
 
-    fun findBluetoothWatchDevice(): AudioDeviceInfo? {
+    fun findBluetoothWatchCommDevice(): AudioDeviceInfo? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val devices = audioManager.availableCommunicationDevices
-            // Prefer Bluetooth SCO (Amazfit GTR 3 Pro HFP)
             val sco = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
             if (sco != null) return sco
             val ble = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
@@ -58,19 +67,31 @@ class BluetoothAudioRouter(private val context: Context) {
         return null
     }
 
-    fun getAvailableBluetoothName(): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val dev = findBluetoothWatchDevice()
-            if (dev != null) {
-                return dev.productName?.toString()?.takeIf { it.isNotBlank() } ?: "藍牙通話裝置 (SCO)"
-            }
-        }
+    private fun findBluetoothOutputDevice(): AudioDeviceInfo? {
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val bt = outputs.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        return outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+    }
+
+    private fun findBluetoothInputDevice(): AudioDeviceInfo? {
+        val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        return inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            ?: inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+    }
+
+    fun getAvailableBluetoothName(): String {
+        val dev = findBluetoothWatchCommDevice() ?: findBluetoothOutputDevice()
+        if (dev != null) {
+            val typeTag = if (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) "HFP/SCO" else "BLE"
+            val name = dev.productName?.toString()?.takeIf { it.isNotBlank() } ?: "藍牙通話裝置"
+            return "$name ($typeTag)"
         }
-        return bt?.productName?.toString()?.takeIf { it.isNotBlank() } ?: "未偵測到藍牙通話裝置"
+        val a2dp = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+        if (a2dp != null) {
+            return "${a2dp.productName} (僅媒體音訊，請開啟手錶藍牙通話)"
+        }
+        return "未偵測到藍牙通話裝置 (請確認 GTR 3 Pro 藍牙通話已連線)"
     }
 
     @SuppressLint("MissingPermission")
@@ -81,136 +102,218 @@ class BluetoothAudioRouter(private val context: Context) {
         onStatusMessage: (String) -> Unit
     ) {
         if (running.getAndSet(true)) return
+        scoConnected.set(false)
 
-        previousAudioMode = audioManager.mode
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        setupJob = scope.launch(Dispatchers.IO) {
+            requestVoiceAudioFocus()
 
-        if (preferBluetooth) {
-            routeToBluetooth(onStatusMessage)
-        } else {
-            activeBluetoothDeviceName = "手機麥克風 / 擴音"
-            onStatusMessage("音訊路由：手機本機")
-        }
+            previousAudioMode = audioManager.mode
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioManager.isSpeakerphoneOn = false
 
-        // 1. Setup AudioRecord (16kHz, 16-bit mono PCM)
-        val minRecBuf = AudioRecord.getMinBufferSize(
-            INPUT_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(CAPTURE_CHUNK_BYTES * 4)
+            var btOut: AudioDeviceInfo? = null
+            var btIn: AudioDeviceInfo? = null
 
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            INPUT_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minRecBuf
-        )
-
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            Log.e(TAG, "AudioRecord failed to initialize")
-            onStatusMessage("麥克風初始化失敗，請確認錄音權限")
-            stop()
-            return
-        }
-
-        if (AcousticEchoCanceler.isAvailable()) {
-            echoCanceler = AcousticEchoCanceler.create(record.audioSessionId)?.apply {
-                enabled = true
+            if (preferBluetooth) {
+                registerScoReceiver()
+                val routed = routeToBluetoothAndWait(onStatusMessage)
+                if (routed) {
+                    btOut = findBluetoothOutputDevice()
+                    btIn = findBluetoothInputDevice()
+                }
+            } else {
+                activeBluetoothDeviceName = "手機麥克風 / 擴音"
+                audioManager.isSpeakerphoneOn = true
+                onStatusMessage("音訊路由：手機本機")
             }
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
-                enabled = true
+
+            if (!running.get()) return@launch
+
+            // 1. Setup AudioRecord (16kHz, 16-bit mono PCM)
+            val minRecBuf = AudioRecord.getMinBufferSize(
+                INPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(CAPTURE_CHUNK_BYTES * 4)
+
+            val record = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                INPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minRecBuf
+            )
+
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioRecord failed to initialize")
+                onStatusMessage("麥克風初始化失敗，請確認錄音權限")
+                stop()
+                return@launch
             }
-        }
 
-        audioRecord = record
-        record.startRecording()
+            if (btIn != null) {
+                record.preferredDevice = btIn
+            }
 
-        // 2. Setup AudioTrack (24kHz, 16-bit mono PCM)
-        val minPlayBuf = AudioTrack.getMinBufferSize(
-            OUTPUT_SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(OUTPUT_SAMPLE_RATE / 5 * 2) // ~200ms buffer
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(OUTPUT_SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minPlayBuf)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        audioTrack = track
-        track.play()
-
-        // Capture loop
-        recordJob = scope.launch(Dispatchers.IO) {
-            val buffer = ByteArray(CAPTURE_CHUNK_BYTES)
-            while (isActive && running.get()) {
-                val read = record.read(buffer, 0, buffer.size)
-                if (read > 0) {
-                    val chunk = if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read)
-                    onAudioCaptured(chunk)
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(record.audioSessionId)?.apply {
+                    enabled = true
                 }
             }
-        }
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
 
-        // Playback loop
-        playJob = scope.launch(Dispatchers.IO) {
-            while (isActive && running.get()) {
-                try {
-                    val data = playbackQueue.take()
-                    if (running.get() && data.isNotEmpty()) {
-                        track.write(data, 0, data.size)
+            audioRecord = record
+            record.startRecording()
+
+            // 2. Setup AudioTrack (24kHz, 16-bit mono PCM)
+            val minPlayBuf = AudioTrack.getMinBufferSize(
+                OUTPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(OUTPUT_SAMPLE_RATE / 5 * 2)
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(OUTPUT_SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minPlayBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+
+            if (btOut != null) {
+                track.preferredDevice = btOut
+            }
+
+            audioTrack = track
+            track.play()
+
+            // Capture loop
+            recordJob = launch(Dispatchers.IO) {
+                val buffer = ByteArray(CAPTURE_CHUNK_BYTES)
+                while (isActive && running.get()) {
+                    val read = record.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        val chunk = if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read)
+                        onAudioCaptured(chunk)
                     }
-                } catch (_: InterruptedException) {
-                    break
-                } catch (e: Exception) {
-                    Log.w(TAG, "AudioTrack write error: ${e.message}")
+                }
+            }
+
+            // Playback loop
+            playJob = launch(Dispatchers.IO) {
+                while (isActive && running.get()) {
+                    try {
+                        val data = playbackQueue.take()
+                        if (running.get() && data.isNotEmpty()) {
+                            track.write(data, 0, data.size)
+                        }
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (e: Exception) {
+                        Log.w(TAG, "AudioTrack write error: ${e.message}")
+                    }
                 }
             }
         }
     }
 
+    private fun requestVoiceAudioFocus() {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener { }
+            .build()
+        audioFocusRequest = req
+        audioManager.requestAudioFocus(req)
+    }
+
     @Suppress("DEPRECATION")
-    private fun routeToBluetooth(onStatusMessage: (String) -> Unit) {
-        var routed = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val btDevice = findBluetoothWatchDevice()
-            if (btDevice != null) {
-                val ok = audioManager.setCommunicationDevice(btDevice)
-                if (ok) {
-                    activeBluetoothDeviceName = btDevice.productName?.toString()?.takeIf { it.isNotBlank() }
-                        ?: "藍牙手錶 (SCO)"
-                    onStatusMessage("已接通藍牙通話通道：$activeBluetoothDeviceName")
-                    routed = true
+    private fun registerScoReceiver() {
+        if (scoReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val state = intent?.getIntExtra(
+                    AudioManager.EXTRA_SCO_AUDIO_STATE,
+                    AudioManager.SCO_AUDIO_STATE_DISCONNECTED
+                ) ?: return
+                if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
+                    scoConnected.set(true)
                 }
             }
         }
-        if (!routed) {
-            try {
-                audioManager.startBluetoothSco()
-                audioManager.isBluetoothScoOn = true
-                activeBluetoothDeviceName = getAvailableBluetoothName()
-                onStatusMessage("已嘗試啟用傳統藍牙 SCO：$activeBluetoothDeviceName")
-            } catch (e: Exception) {
-                Log.w(TAG, "Legacy SCO fallback failed: ${e.message}")
-                activeBluetoothDeviceName = "手機麥克風 (未連線藍牙通話)"
-                onStatusMessage("找不到藍牙通話裝置，改用手機收音")
+        scoReceiver = receiver
+        val filter = IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun routeToBluetoothAndWait(onStatusMessage: (String) -> Unit): Boolean {
+        var requestedModern = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val btDevice = findBluetoothWatchCommDevice()
+            if (btDevice != null) {
+                val ok = audioManager.setCommunicationDevice(btDevice)
+                requestedModern = ok
+                activeBluetoothDeviceName = btDevice.productName?.toString()?.takeIf { it.isNotBlank() }
+                    ?: "藍牙手錶 (SCO)"
+                onStatusMessage("正在接通手錶藍牙通話：$activeBluetoothDeviceName...")
             }
+        }
+
+        // Also trigger legacy SCO on Chinese ROMs (Vivo OriginOS) to guarantee HFP audio link opens
+        try {
+            audioManager.startBluetoothSco()
+            audioManager.isBluetoothScoOn = true
+        } catch (e: Exception) {
+            Log.w(TAG, "startBluetoothSco warning: ${e.message}")
+        }
+
+        // Wait up to 2.0s for SCO link to actually become active before creating AudioRecord/AudioTrack
+        repeat(20) {
+            if (!running.get()) return false
+            val modernActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cur = audioManager.communicationDevice
+                cur?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    cur?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            } else false
+
+            if (scoConnected.get() || modernActive) {
+                activeBluetoothDeviceName = getAvailableBluetoothName()
+                onStatusMessage("已接通手錶麥克風與喇叭：$activeBluetoothDeviceName")
+                return true
+            }
+            delay(100)
+        }
+
+        return if (requestedModern || findBluetoothOutputDevice() != null) {
+            activeBluetoothDeviceName = getAvailableBluetoothName()
+            onStatusMessage("已切換至藍牙通道：$activeBluetoothDeviceName")
+            true
+        } else {
+            activeBluetoothDeviceName = getAvailableBluetoothName()
+            onStatusMessage("未偵測到手錶 HFP 藍牙通話，目前改用手機收音（請確認 GTR 3 Pro 藍牙通話已連線）")
+            false
         }
     }
 
@@ -236,9 +339,17 @@ class BluetoothAudioRouter(private val context: Context) {
     fun stop() {
         if (!running.getAndSet(false)) return
 
+        setupJob?.cancel()
         recordJob?.cancel()
         playJob?.cancel()
         playbackQueue.clear()
+
+        scoReceiver?.let {
+            try {
+                context.unregisterReceiver(it)
+            } catch (_: Exception) {}
+        }
+        scoReceiver = null
 
         try {
             echoCanceler?.release()
@@ -273,6 +384,13 @@ class BluetoothAudioRouter(private val context: Context) {
             audioManager.isBluetoothScoOn = false
             audioManager.stopBluetoothSco()
         } catch (_: Exception) {}
+
+        audioFocusRequest?.let {
+            try {
+                audioManager.abandonAudioFocusRequest(it)
+            } catch (_: Exception) {}
+        }
+        audioFocusRequest = null
 
         audioManager.mode = previousAudioMode
     }
